@@ -73,3 +73,13 @@ yarn-error.log
 !.yarn/releases
 !.yarn/sdks
 !.yarn/versions
+
+# ML Model binaries (store separately - not in git)
+# Download and place manually:
+#   Android: android/app/src/main/assets/yolov8n.tflite
+#   iOS:     ios/MixVisionApp/Models/yolov8n.mlmodel
+*.pt
+*.mlmodel
+*.mlmodelc
+android/app/src/main/assets/*.tflite
+yolov8n_tflite.tar.gz
