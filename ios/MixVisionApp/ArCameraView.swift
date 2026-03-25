@@ -28,6 +28,11 @@ class ArCameraView: UIView, ARSCNViewDelegate {
   private var isProcessingFrame = false
   private var frameCount = 0                        // 10fps control
 
+  // --- Ring State ---
+  private var currentRingConfigs: [RingConfig] = []
+  private let defaultCupHeightM: Float = 0.12       // 120mm default
+  private let defaultCupRadiusM: Float = 0.045      // 45mm default
+
   // MARK: - Init
 
   override init(frame: CGRect) {
@@ -71,6 +76,16 @@ class ArCameraView: UIView, ARSCNViewDelegate {
     }
   }
 
+  // MARK: - recipeRings prop
+
+  @objc var recipeRings: NSArray? {
+    didSet {
+      let arr = (recipeRings as? [[String: Any]]) ?? []
+      currentRingConfigs = parseRingConfigs(from: arr)
+      updateRingsOnCurrentAnchor()
+    }
+  }
+
   // MARK: - isActive prop
 
   @objc var isActive: Bool = false {
@@ -100,7 +115,34 @@ class ArCameraView: UIView, ARSCNViewDelegate {
 
   // MARK: - ARSCNViewDelegate
 
-  func renderer(_ renderer: SCNSceneRenderer, didAdd node: SCNNode, for anchor: ARAnchor) {}
+  func renderer(_ renderer: SCNSceneRenderer, didAdd node: SCNNode, for anchor: ARAnchor) {
+    guard anchor === currentAnchor else { return }
+    addRingNodes(to: node, rings: currentRingConfigs)
+  }
+
+  // MARK: - 3D Ring Node Management
+
+  private func addRingNodes(to node: SCNNode, rings: [RingConfig]) {
+    // Remove existing ring nodes before re-adding
+    node.childNodes.filter { $0.name?.hasPrefix("ring_") == true }
+                   .forEach { $0.removeFromParentNode() }
+
+    for ring in rings {
+      let yOffset = computeRingYOffsetM(ratio: ring.ratio, cupHeightM: defaultCupHeightM)
+      let ringNode = createRingNode(
+        config: ring,
+        cupRadiusM: defaultCupRadiusM,
+        yOffsetM: yOffset
+      )
+      node.addChildNode(ringNode)
+    }
+  }
+
+  private func updateRingsOnCurrentAnchor() {
+    guard let anchor = currentAnchor,
+          let node = sceneView.node(for: anchor) else { return }
+    addRingNodes(to: node, rings: currentRingConfigs)
+  }
 
   // Step 3-2: 10fps control (every 3 frames)
   func session(_ session: ARSession, didUpdate frame: ARFrame) {
