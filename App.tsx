@@ -6,6 +6,7 @@ import LevelGuideOverlay from './src/components/LevelGuideOverlay';
 import AccuracyMonitor from './src/components/AccuracyMonitor';
 import { useCocktailStore } from './src/store/useCocktailStore';
 import type { CupDetectedEvent } from './src/components/ArCameraView';
+import { calculateRingConfigs } from './src/utils/ringConfig';
 
 export default function App() {
   const { hasPermission, requestPermission } = useCameraPermission();
@@ -88,6 +89,7 @@ export default function App() {
   }
 
   const currentStep = recipe[currentStepIndex];
+  const ringConfigs = calculateRingConfigs(recipe, currentStepIndex);
 
   return (
     <View style={styles.container}>
@@ -95,6 +97,7 @@ export default function App() {
       <ArCameraView
         style={StyleSheet.absoluteFill}
         isActive={true}
+        recipeRings={ringConfigs}
         onCupDetected={handleCupDetected}
         onAnchorUpdate={handleAnchorUpdate}
       />
