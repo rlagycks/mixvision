@@ -1,7 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { StyleSheet } from 'react-native';
-import Svg, { G, Line, Text as SvgText } from 'react-native-svg';
+import Svg, { Text as SvgText } from 'react-native-svg';
 import { useCocktailStore } from '../store/useCocktailStore';
+import { calculateRingConfigs } from '../utils/ringConfig';
+import { calculateRingScreenPositions } from '../utils/ringPositions';
 
 const EMA_ALPHA = 0.2;
 
@@ -26,38 +28,26 @@ const LevelGuideOverlay = () => {
 
   if (!smoothed) return null;
 
+  const ringConfigs = calculateRingConfigs(recipe, currentStepIndex);
+  const ringPositions = calculateRingScreenPositions(smoothed, cupHeightPx, ringConfigs);
+
   return (
     <Svg style={StyleSheet.absoluteFill} pointerEvents="none">
-      {recipe.map((step, index) => {
-        const isCurrentStep = index === currentStepIndex;
-        const lineY = smoothed.y - cupHeightPx * step.ratio;
-
+      {ringConfigs.map((ring, index) => {
+        const pos = ringPositions[index];
         return (
-          <G key={`${step.name}-${index}`}>
-            <Line
-              x1={smoothed.x - 80}
-              y1={lineY}
-              x2={smoothed.x + 80}
-              y2={lineY}
-              stroke={step.guideColor}
-              strokeWidth={isCurrentStep ? 4 : 2}
-              strokeDasharray={isCurrentStep ? undefined : '5 5'}
-              opacity={isCurrentStep ? 1 : 0.6}
-            />
-            {isCurrentStep && (
-              <SvgText
-                x={smoothed.x + 90}
-                y={lineY + 5}
-                fill="white"
-                fontSize="16"
-                fontWeight="bold"
-                stroke="black"
-                strokeWidth={0.5}
-              >
-                {step.name} {step.amount}
-              </SvgText>
-            )}
-          </G>
+          <SvgText
+            key={`${ring.label}-${index}`}
+            x={smoothed.x + 90}
+            y={pos.y + 5}
+            fill={ring.isCurrent ? 'white' : 'rgba(255,255,255,0.6)'}
+            fontSize={ring.isCurrent ? '16' : '14'}
+            fontWeight={ring.isCurrent ? 'bold' : 'normal'}
+            stroke="black"
+            strokeWidth={0.5}
+          >
+            {ring.label} {recipe[index].amount}
+          </SvgText>
         );
       })}
     </Svg>
