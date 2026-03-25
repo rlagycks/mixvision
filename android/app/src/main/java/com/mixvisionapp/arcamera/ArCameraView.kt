@@ -5,6 +5,7 @@ import android.graphics.PointF
 import android.opengl.GLES11Ext
 import android.opengl.GLES20
 import android.opengl.GLSurfaceView
+import android.opengl.Matrix
 import android.util.Log
 import android.widget.FrameLayout
 import com.facebook.react.bridge.Arguments
@@ -26,6 +27,8 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
+import kotlin.math.cos
+import kotlin.math.sin
 
 class ArCameraView(context: Context) : FrameLayout(context), GLSurfaceView.Renderer {
 
@@ -54,6 +57,13 @@ class ArCameraView(context: Context) : FrameLayout(context), GLSurfaceView.Rende
     private var texCoordAttrib = 0
     private var cameraTextureUniform = 0
 
+    // --- Ring Renderer ---
+    private var ringProgram = 0
+    private var ringPositionAttrib = 0
+    private var ringMvpUniform = 0
+    private var ringColorUniform = 0
+    private lateinit var ringVertexBuffer: FloatBuffer
+
     // NDC quad: 4 corners as 2D points (x,y)
     private val QUAD_POSITIONS = floatArrayOf(
         -1f, -1f,
@@ -64,6 +74,8 @@ class ArCameraView(context: Context) : FrameLayout(context), GLSurfaceView.Rende
 
     companion object {
         private const val TAG = "ArCameraView"
+
+        // Camera background shaders
         private const val VS_SRC = """
             attribute vec4 a_Position;
             attribute vec2 a_TexCoord;
@@ -82,6 +94,26 @@ class ArCameraView(context: Context) : FrameLayout(context), GLSurfaceView.Rende
                 gl_FragColor = texture2D(u_Texture, v_TexCoord);
             }
         """
+
+        // 3D Ring shaders
+        private const val RING_VS = """
+            attribute vec3 a_Position;
+            uniform mat4 u_MVP;
+            void main() {
+                gl_Position = u_MVP * vec4(a_Position, 1.0);
+            }
+        """
+        private const val RING_FS = """
+            precision mediump float;
+            uniform vec4 u_Color;
+            void main() {
+                gl_FragColor = u_Color;
+            }
+        """
+
+        private const val RING_SEGMENTS = 36
+        private const val RING_INNER_R = 0.036f  // 36mm inner radius
+        private const val RING_OUTER_R = 0.050f  // 50mm outer radius (14mm wide ring)
     }
 
     // --- TFLite ---
@@ -95,6 +127,11 @@ class ArCameraView(context: Context) : FrameLayout(context), GLSurfaceView.Rende
     private var lastAnchorScreenPos: PointF? = null
     private var lastValidAnchorPos: PointF? = null
 
+    // --- Ring State ---
+    @Volatile private var currentRings: List<RingConfig> = emptyList()
+    @Volatile var cupHeightMeters: Float = 0.12f
+        private set
+
     // --- Detection pipeline ---
     private var pendingDetection: DetectionResult? = null
 
@@ -106,7 +143,9 @@ class ArCameraView(context: Context) : FrameLayout(context), GLSurfaceView.Rende
         val confidence: Float,
         val signalSource: String,
         val latency: Long,
-        val cupHeightPx: Float
+        val cupHeightPx: Float,
+        val dTableMm: Float,
+        val bboxHNorm: Float
     )
 
     private data class DepthSignal(val center: PointF?, val dTableMm: Float)
@@ -160,7 +199,6 @@ class ArCameraView(context: Context) : FrameLayout(context), GLSurfaceView.Rende
                         updateMode = Config.UpdateMode.LATEST_CAMERA_IMAGE
                     })
                 }
-                // Reset flag so texture name is set on next draw
                 cameraTextureNameSet = false
                 Log.d(TAG, "ARCore session created OK")
             } catch (e: Exception) {
@@ -190,6 +228,10 @@ class ArCameraView(context: Context) : FrameLayout(context), GLSurfaceView.Rende
         interpreter?.close()
     }
 
+    fun setRecipeRings(rings: List<RingConfig>) {
+        currentRings = rings
+    }
+
     // =========================================================
     // MARK: - GL Surface Callbacks
     // =========================================================
@@ -198,7 +240,7 @@ class ArCameraView(context: Context) : FrameLayout(context), GLSurfaceView.Rende
         Log.d(TAG, "onSurfaceCreated called")
         GLES20.glClearColor(0f, 0f, 0f, 1f)
 
-        // Create OES texture for camera feed
+        // Camera OES texture
         val textures = IntArray(1)
         GLES20.glGenTextures(1, textures, 0)
         cameraTextureId = textures[0]
@@ -208,7 +250,7 @@ class ArCameraView(context: Context) : FrameLayout(context), GLSurfaceView.Rende
         GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_NEAREST)
         GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_NEAREST)
 
-        // Build background shader program
+        // Camera background shader program
         val vs = compileShader(GLES20.GL_VERTEX_SHADER, VS_SRC.trimIndent())
         val fs = compileShader(GLES20.GL_FRAGMENT_SHADER, FS_SRC.trimIndent())
         backgroundProgram = GLES20.glCreateProgram()
@@ -218,15 +260,27 @@ class ArCameraView(context: Context) : FrameLayout(context), GLSurfaceView.Rende
         val linkStatus = IntArray(1)
         GLES20.glGetProgramiv(backgroundProgram, GLES20.GL_LINK_STATUS, linkStatus, 0)
         if (linkStatus[0] == 0) {
-            Log.e(TAG, "Shader program link FAILED: ${GLES20.glGetProgramInfoLog(backgroundProgram)}")
+            Log.e(TAG, "Background shader link FAILED: ${GLES20.glGetProgramInfoLog(backgroundProgram)}")
         } else {
-            Log.d(TAG, "Shader program linked OK")
+            Log.d(TAG, "Background shader linked OK")
         }
         positionAttrib = GLES20.glGetAttribLocation(backgroundProgram, "a_Position")
         texCoordAttrib = GLES20.glGetAttribLocation(backgroundProgram, "a_TexCoord")
         cameraTextureUniform = GLES20.glGetUniformLocation(backgroundProgram, "u_Texture")
-
         cameraTextureNameSet = false
+
+        // Ring shader program
+        val ringVs = compileShader(GLES20.GL_VERTEX_SHADER, RING_VS.trimIndent())
+        val ringFs = compileShader(GLES20.GL_FRAGMENT_SHADER, RING_FS.trimIndent())
+        ringProgram = GLES20.glCreateProgram()
+        GLES20.glAttachShader(ringProgram, ringVs)
+        GLES20.glAttachShader(ringProgram, ringFs)
+        GLES20.glLinkProgram(ringProgram)
+        ringPositionAttrib = GLES20.glGetAttribLocation(ringProgram, "a_Position")
+        ringMvpUniform = GLES20.glGetUniformLocation(ringProgram, "u_MVP")
+        ringColorUniform = GLES20.glGetUniformLocation(ringProgram, "u_Color")
+        ringVertexBuffer = generateRingVertices()
+        Log.d(TAG, "Ring shader and vertices ready")
     }
 
     override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
@@ -259,7 +313,6 @@ class ArCameraView(context: Context) : FrameLayout(context), GLSurfaceView.Rende
             return
         }
 
-        // Set camera texture name once per session (must be on GL thread)
         if (!cameraTextureNameSet && cameraTextureId >= 0) {
             session.setCameraTextureName(cameraTextureId)
             cameraTextureNameSet = true
@@ -270,13 +323,22 @@ class ArCameraView(context: Context) : FrameLayout(context), GLSurfaceView.Rende
         try {
             val frame = session.update()
 
-            // Draw camera feed as background
+            // Draw camera feed as background (depth disabled)
             drawCameraBackground(frame)
 
             if (frame.camera.trackingState != TrackingState.TRACKING) return
 
-            // Deliver pending detection to JS (from previous inference cycle)
+            // Draw 3D rings anchored in world space
+            drawRings(frame)
+
+            // Deliver pending detection from previous inference cycle
             pendingDetection?.let { det ->
+                // Update cup height for 3D ring Y-offset calculation
+                cupHeightMeters = if (det.bboxHNorm > 0 && det.dTableMm > 0) {
+                    (det.bboxHNorm * det.dTableMm / 1000f / 0.8f).coerceIn(0.05f, 0.40f)
+                } else {
+                    0.12f  // 120mm default assumption
+                }
                 if (det.signalSource != "last_anchor") {
                     lastValidAnchorPos = PointF(det.x, det.y)
                     updateAnchorIfNecessary(frame, det.x, det.y, det.signalSource)
@@ -285,7 +347,7 @@ class ArCameraView(context: Context) : FrameLayout(context), GLSurfaceView.Rende
                 pendingDetection = null
             }
 
-            // 10fps control
+            // 10fps inference control (every 3 frames)
             if (frameCount % 3 == 0 && !isInferenceRunning && interpreter != null) {
                 isInferenceRunning = true
                 val startTime = System.currentTimeMillis()
@@ -316,7 +378,9 @@ class ArCameraView(context: Context) : FrameLayout(context), GLSurfaceView.Rende
                                 confidence = if (fusion.signalSource == "depth") 1.0f else mlSignal.confidence,
                                 signalSource = fusion.signalSource,
                                 latency = System.currentTimeMillis() - startTime,
-                                cupHeightPx = cupHeightPx
+                                cupHeightPx = cupHeightPx,
+                                dTableMm = depthSignal.dTableMm,
+                                bboxHNorm = mlSignal.bboxNorm?.get(3) ?: 0f
                             )
                         }
                     } catch (e: Exception) {
@@ -336,7 +400,6 @@ class ArCameraView(context: Context) : FrameLayout(context), GLSurfaceView.Rende
     // =========================================================
 
     private fun drawCameraBackground(frame: Frame) {
-        // Transform NDC quad corners to camera texture UV coords
         val ndcCoords = ByteBuffer.allocateDirect(QUAD_POSITIONS.size * 4)
             .order(ByteOrder.nativeOrder()).asFloatBuffer()
         ndcCoords.put(QUAD_POSITIONS).rewind()
@@ -347,7 +410,6 @@ class ArCameraView(context: Context) : FrameLayout(context), GLSurfaceView.Rende
             Coordinates2d.TEXTURE_NORMALIZED, uvCoords
         )
         uvCoords.rewind()
-
 
         val posBuf = ByteBuffer.allocateDirect(QUAD_POSITIONS.size * 4)
             .order(ByteOrder.nativeOrder()).asFloatBuffer()
@@ -374,6 +436,107 @@ class ArCameraView(context: Context) : FrameLayout(context), GLSurfaceView.Rende
 
         GLES20.glDepthMask(true)
         GLES20.glEnable(GLES20.GL_DEPTH_TEST)
+    }
+
+    // =========================================================
+    // MARK: - 3D Ring Rendering
+    // =========================================================
+
+    /**
+     * Generates an annulus (ring/donut) mesh in the XZ plane centered at origin.
+     * 36 segments × 2 triangles × 3 vertices × 3 floats = 648 floats.
+     */
+    private fun generateRingVertices(): FloatBuffer {
+        val verts = FloatArray(RING_SEGMENTS * 6 * 3)
+        for (i in 0 until RING_SEGMENTS) {
+            val a0 = 2.0 * Math.PI * i / RING_SEGMENTS
+            val a1 = 2.0 * Math.PI * (i + 1) / RING_SEGMENTS
+            val c0 = cos(a0).toFloat(); val s0 = sin(a0).toFloat()
+            val c1 = cos(a1).toFloat(); val s1 = sin(a1).toFloat()
+            val b = i * 18
+            // Triangle 1: inner0, outer0, inner1
+            verts[b]    = c0 * RING_INNER_R; verts[b+1]  = 0f; verts[b+2]  = s0 * RING_INNER_R
+            verts[b+3]  = c0 * RING_OUTER_R; verts[b+4]  = 0f; verts[b+5]  = s0 * RING_OUTER_R
+            verts[b+6]  = c1 * RING_INNER_R; verts[b+7]  = 0f; verts[b+8]  = s1 * RING_INNER_R
+            // Triangle 2: inner1, outer0, outer1
+            verts[b+9]  = c1 * RING_INNER_R; verts[b+10] = 0f; verts[b+11] = s1 * RING_INNER_R
+            verts[b+12] = c0 * RING_OUTER_R; verts[b+13] = 0f; verts[b+14] = s0 * RING_OUTER_R
+            verts[b+15] = c1 * RING_OUTER_R; verts[b+16] = 0f; verts[b+17] = s1 * RING_OUTER_R
+        }
+        return ByteBuffer.allocateDirect(verts.size * 4)
+            .order(ByteOrder.nativeOrder()).asFloatBuffer()
+            .also { it.put(verts).rewind() }
+    }
+
+    /**
+     * Computes MVP matrix for a ring placed at yOffsetM meters above the anchor's world position.
+     */
+    private fun computeRingMvp(frame: Frame, anchor: Anchor, yOffsetM: Float): FloatArray {
+        val proj = FloatArray(16)
+        val view = FloatArray(16)
+        frame.camera.getProjectionMatrix(proj, 0, 0.01f, 100f)
+        frame.camera.getViewMatrix(view, 0)
+
+        // Anchor world matrix (position + rotation from ARCore tracking)
+        val anchorMat = FloatArray(16)
+        anchor.pose.toMatrix(anchorMat, 0)
+
+        // Translate up by yOffsetM in anchor-local space (Y = up in ARCore)
+        val translateMat = FloatArray(16)
+        Matrix.setIdentityM(translateMat, 0)
+        Matrix.translateM(translateMat, 0, 0f, yOffsetM, 0f)
+
+        val model = FloatArray(16)
+        Matrix.multiplyMM(model, 0, anchorMat, 0, translateMat, 0)
+
+        val vm = FloatArray(16)
+        Matrix.multiplyMM(vm, 0, view, 0, model, 0)
+
+        val mvp = FloatArray(16)
+        Matrix.multiplyMM(mvp, 0, proj, 0, vm, 0)
+        return mvp
+    }
+
+    /**
+     * Draws all recipe rings anchored in 3D world space.
+     * Rings are rendered as perspective-correct annuli at each recipe fill level.
+     */
+    private fun drawRings(frame: Frame) {
+        val anchor = currentAnchor ?: return
+        if (anchor.trackingState != TrackingState.TRACKING) return
+        val rings = currentRings.ifEmpty { return }
+
+        GLES20.glEnable(GLES20.GL_BLEND)
+        GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
+        GLES20.glEnable(GLES20.GL_DEPTH_TEST)
+        GLES20.glDepthMask(false)
+
+        GLES20.glUseProgram(ringProgram)
+        ringVertexBuffer.rewind()
+        GLES20.glEnableVertexAttribArray(ringPositionAttrib)
+        GLES20.glVertexAttribPointer(ringPositionAttrib, 3, GLES20.GL_FLOAT, false, 0, ringVertexBuffer)
+
+        val cupH = cupHeightMeters
+        for (ring in rings) {
+            val yOffset = ring.ratio * cupH
+            val mvp = computeRingMvp(frame, anchor, yOffset)
+            GLES20.glUniformMatrix4fv(ringMvpUniform, 1, false, mvp, 0)
+
+            val colorInt = ring.color
+            val alpha = if (ring.isCurrent) 0.9f else 0.5f
+            GLES20.glUniform4f(
+                ringColorUniform,
+                android.graphics.Color.red(colorInt) / 255f,
+                android.graphics.Color.green(colorInt) / 255f,
+                android.graphics.Color.blue(colorInt) / 255f,
+                alpha
+            )
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLES, 0, RING_SEGMENTS * 6)
+        }
+
+        GLES20.glDisableVertexAttribArray(ringPositionAttrib)
+        GLES20.glDepthMask(true)
+        GLES20.glDisable(GLES20.GL_BLEND)
     }
 
     // =========================================================
